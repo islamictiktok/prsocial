@@ -12,7 +12,6 @@ from instagrapi import Client
 
 API_TOKEN = os.getenv("PR_API_TOKEN", "").strip()
 BASE_URL = "https://api.pr.social/api/v1"
-
 ACCOUNTS_CONFIG = json.loads(os.getenv("IG_ACCOUNTS", "[]"))
 SESSIONS_DIR = "ig_sessions"
 os.makedirs(SESSIONS_DIR, exist_ok=True)
@@ -27,8 +26,9 @@ WORKER_STATS = {
 }
 
 ig_clients = {}
-account_pause = {}
-service_cooldowns = {}
+account_pause = {}        # username -> timestamp
+service_cooldowns = {}    # service_id -> timestamp
+state_tracking = {}       # username -> (state, since_ts) for warnings
 
 
 def log(msg):
@@ -192,7 +192,7 @@ def add_accounts_with_retry(usernames, max_attempts=3):
             if attempt < max_attempts:
                 time.sleep(wait + 2)
                 continue
-        log(f"نتيجة ربط الحسابات في PR.SOCIAL: {res}")
+        log(f"نتيجة ربط الحسابات: {res}")
         return
 
 
@@ -261,51 +261,96 @@ def report_single(order_id, account):
         return False
 
 
+def _track_state(uname, state):
+    """يسجل تغير الحالة ويحذر إذا بقيت طويلاً في حالة غير مؤكدة."""
+    prev = state_tracking.get(uname)
+    now = time.time()
+    if prev is None or prev[0] != state:
+        if prev is not None:
+            log(f"🔄 [{uname}] تغيرت الحالة: {prev[0]} → {state}")
+        state_tracking[uname] = (state, now)
+    else:
+        if state in ("none", "failed", "checking", "waiting") and now - prev[1] > 1800:
+            mins = int((now - prev[1]) / 60)
+            log(f"⚠️ [{uname}] في حالة {state} منذ {mins} دقيقة — قد تحتاج للتواصل مع الدعم")
+
+
 def handle_unconfirmed_accounts():
-    """✅ النسخة المصححة: لا تطلب post_url في حالة none/failed."""
+    """يعالج التأكيد وفق توثيق PR.SOCIAL، مع احترام cooldowns."""
     _, data = pr_get("/accounts/confirm")
     if not isinstance(data, dict) or not data.get("required"):
         return
+
     for acc in data.get("accounts", []):
         uname = acc.get("username")
         state = acc.get("state")
         post_url = acc.get("post_url")
+        until = acc.get("until")
         how = acc.get("how")
         retry_after = acc.get("retry_after", 0)
+
         if uname not in ig_clients:
             continue
 
-        # none / failed: انتظر getOrders يُسند مهمة لايك (الامتحان)
-        if state in ("none", "failed"):
-            log(f"⏳ [{uname}] state={state} — بانتظار مهمة لايك من getOrders")
+        _track_state(uname, state)
+
+        # احترام cooldown الحساب
+        if account_pause.get(uname, 0) > time.time():
             continue
 
-        # checking: انتظر
+        # none / failed → جرّب post=1
+        if state in ("none", "failed"):
+            _, pd = pr_get("/accounts/confirm", {"usernames": uname, "post": "1"})
+            if not isinstance(pd, dict):
+                account_pause[uname] = time.time() + 300
+                continue
+
+            if pd.get("error") == "confirm_unavailable":
+                log(f"⏳ [{uname}] state={state} — confirm_unavailable، انتظر 10 دقائق")
+                account_pause[uname] = time.time() + 600
+                continue
+
+            got_post = None
+            for p in pd.get("accounts", []):
+                if p.get("username") == uname and p.get("post_url"):
+                    got_post = p["post_url"]
+                    break
+
+            if got_post:
+                log(f"🧪 [{uname}] تأكيد عبر post_url: {got_post[:80]}")
+                ok, reason = execute_ig_task(uname, "like", got_post)
+                if ok:
+                    log(f"✅ [{uname}] تم إرسال لايك التأكيد، بانتظار فحص النظام")
+                    account_pause[uname] = time.time() + 180
+                else:
+                    log(f"❌ [{uname}] فشل لايك التأكيد: {reason}")
+                    account_pause[uname] = time.time() + 300
+                continue
+
+            log(f"⏳ [{uname}] state={state} — لا post_url، انتظر 5 دقائق")
+            account_pause[uname] = time.time() + 300
+            continue
+
+        # waiting → اعمل لايك على post_url قبل until
+        if state == "waiting" and post_url:
+            log(f"🧪 [{uname}] waiting — like post_url قبل {until}")
+            ok, reason = execute_ig_task(uname, "like", post_url)
+            if ok:
+                account_pause[uname] = time.time() + 120
+            else:
+                account_pause[uname] = time.time() + 300
+            continue
+
+        # checking → انتظر retry_after
         if state == "checking":
             wait = int(retry_after) if retry_after else 60
-            log(f"🔍 [{uname}] أول لايك قيد الفحص، انتظر {wait}s")
+            log(f"🔍 [{uname}] checking — انتظر {wait}s")
             account_pause[uname] = time.time() + wait
             continue
 
-        # waiting: استخدم post_url
-        if state == "waiting" and post_url:
-            log(f"🧪 تأكيد [{uname}] عبر post_url (how={how})")
-            execute_ig_task(uname, "like", post_url)
-            time.sleep(10)
-            continue
-
-        # waiting بدون post_url: اطلبه بـ post=1
-        if state == "waiting" and not post_url:
-            _, post_data = pr_get("/accounts/confirm", {"usernames": uname, "post": "1"})
-            if isinstance(post_data, dict):
-                for p_acc in post_data.get("accounts", []):
-                    if p_acc.get("post_url"):
-                        post_url = p_acc["post_url"]
-                        break
-            if post_url:
-                log(f"🧪 تأكيد [{uname}] عبر post_url (post=1)")
-                execute_ig_task(uname, "like", post_url)
-                time.sleep(10)
+        # confirmed → لا شيء
+        if state == "confirmed":
+            account_pause.pop(uname, None)
 
 
 def worker_loop():
@@ -313,12 +358,14 @@ def worker_loop():
         WORKER_STATS["status"] = "missing_api_token"
         log("🛑 لم يتم ضبط PR_API_TOKEN.")
         return
+
     WORKER_STATS["status"] = "loading_sessions"
     init_all_accounts()
     if not ig_clients:
         WORKER_STATS["status"] = "stopped_no_accounts"
         log("🛑 لا توجد جلسات نشطة.")
         return
+
     WORKER_STATS["status"] = "running"
     last_confirm = 0
     last_services = 0
@@ -326,9 +373,12 @@ def worker_loop():
 
     while True:
         try:
+            # 1) فحص التأكيد كل 5 دقائق
             if time.time() - last_confirm > 300:
                 handle_unconfirmed_accounts()
                 last_confirm = time.time()
+
+            # 2) تحديث الخدمات
             if time.time() - last_services > 300 or not cached_services:
                 _, srv_data = pr_get("/services")
                 cached_services = [s for s in srv_data.get("services", [])
@@ -336,6 +386,7 @@ def worker_loop():
                                    and s.get("action") in ("like", "follow")
                                    and s.get("available", 0) > 0]
                 last_services = time.time()
+
             if not cached_services:
                 time.sleep(60)
                 continue
@@ -344,27 +395,78 @@ def worker_loop():
                 sid = srv["service_id"]
                 action = srv["action"]
                 delay = max(int(srv.get("delay", 15)), 15)
+
+                # احترام cooldown الخدمة
                 if service_cooldowns.get(sid, 0) > time.time():
                     continue
+
                 safe_count = max(1, min(20, int((600 - 120) / max(delay, 5))))
-                count = min(len(ig_clients) * safe_count, safe_count)
+                count = min(len(ig_clients) * 2, safe_count)
 
                 _, batch = pr_post("/getOrders", {"service_id": sid, "count": count})
+
                 if not isinstance(batch, dict) or "error" in batch:
                     err = (batch or {}).get("error", "unknown")
                     retry = (batch or {}).get("retry_after", 60)
+
                     if err in ("flood", "empty", "account_check_pending"):
-                        w = int(retry) if str(retry).isdigit() else 60
-                        service_cooldowns[sid] = time.time() + min(w, 120)
+                        wait = int(retry) if str(retry).isdigit() else 60
+                        service_cooldowns[sid] = time.time() + min(wait, 120)
+
+                    elif err == "account_not_confirmed":
+                        # ✅ الإصلاح الأهم: لا تعيد المحاولة كل 5 ثوانٍ
+                        confirm = batch.get("confirm") or {}
+                        state = confirm.get("state", "?")
+                        wait = confirm.get("retry_after") or retry or 60
+                        try:
+                            wait = int(wait)
+                        except Exception:
+                            wait = 60
+                        wait = max(wait, 60)
+                        service_cooldowns[sid] = time.time() + wait
+                        log(f"⏳ account_not_confirmed ({sid}) state={state} — انتظر {wait}s")
+
+                    elif err == "confirm_unavailable":
+                        # لا يوجد منشور تأكيد، انتظر 5 دقائق
+                        service_cooldowns[sid] = time.time() + 300
+                        log(f"⏳ confirm_unavailable ({sid}) — انتظر 5 دقائق")
+
+                    elif err == "account_check_failed":
+                        # الحساب فشل الفحص، لا فائدة من إعادة المحاولة قريبًا
+                        service_cooldowns[sid] = time.time() + 3600
+                        log(f"❌ account_check_failed ({sid}) — انتظر ساعة")
+
+                    elif err == "account_not_linked":
+                        service_cooldowns[sid] = time.time() + 600
+                        log(f"❌ account_not_linked ({sid}) — الحساب غير مرتبط")
+
+                    elif err == "account_check_pending":
+                        service_cooldowns[sid] = time.time() + 120
+                        log(f"⏳ account_check_pending ({sid})")
+
                     elif err == "service_id_invalid":
+                        log(f"⚠️ service_id_invalid ({sid}) — تحديث الخدمات")
                         cached_services = []
                         break
+
                     elif err in ("service_unavailable", "server_error", "busy"):
+                        log(f"⚠️ {err} — انتظر 30s")
                         time.sleep(30)
+
                     continue
 
+                # معالجة skipped (حسابات موقوفة مؤقتًا)
+                for sk in batch.get("skipped", []):
+                    uname = sk.get("account") or sk.get("username")
+                    wait_sk = sk.get("retry_after", 300)
+                    if uname:
+                        try:
+                            account_pause[uname] = time.time() + int(wait_sk)
+                        except Exception:
+                            account_pause[uname] = time.time() + 300
+
                 if batch.get("not_confirmed", 0) > 0:
-                    log(f"ℹ️ {batch['not_confirmed']} حساب غير مؤكد — سيُؤكد تلقائياً بأول لايك")
+                    log(f"ℹ️ {batch['not_confirmed']} حساب غير مؤكد (سيُعالَج عبر post=1)")
                 if batch.get("checking", 0) > 0:
                     log(f"ℹ️ {batch['checking']} حساب قيد فحص التأكيد")
 
@@ -376,16 +478,20 @@ def worker_loop():
                     oid = item["order_id"]
                     url = item["url"]
                     acc = item["account"]
+
                     if account_pause.get(acc, 0) > time.time():
                         pr_get("/ignore", {"order_id": oid, "account_identity": acc})
                         continue
+
                     ok, reason = execute_ig_task(acc, action, url)
                     if ok:
                         if report_single(oid, acc):
                             WORKER_STATS["tasks_completed"] += 1
                         continue
+
                     WORKER_STATS["tasks_failed"] += 1
                     dec = classify_failure(reason)
+
                     if dec == "cancel":
                         pr_get("/cancel", {"order_id": oid, "account_identity": acc})
                     elif dec == "ignore":
@@ -395,11 +501,15 @@ def worker_loop():
                         w = int(m.group(1)) if m else 300
                         account_pause[acc] = time.time() + w
                         pr_get("/ignore", {"order_id": oid, "account_identity": acc})
+                        log(f"⏸️ [{acc}] إيقاف {w}s بسبب {reason}")
                     elif dec == "drop":
                         ig_clients.pop(acc, None)
                         break
+
                     time.sleep(delay + random.uniform(2, 6))
+
                 time.sleep(5)
+
         except Exception as e:
             log(f"خطأ في حلقة العمل: {type(e).__name__}: {e}")
             time.sleep(30)
@@ -407,16 +517,19 @@ def worker_loop():
 
 app = Flask(__name__)
 
+
 @app.route("/")
 def index():
     return jsonify(WORKER_STATS)
+
 
 @app.route("/health")
 def health():
     return jsonify({"ok": True})
 
+
 if __name__ == "__main__":
     t = threading.Thread(target=worker_loop, daemon=True)
     t.start()
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
