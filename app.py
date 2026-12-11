@@ -77,10 +77,15 @@ def login_with_session(acc):
   try:
     if os.path.exists(session_file):
       cl.load_settings(session_file)
-      # اختبار خفيف للجلسة دون استدعاء get_timeline_feed
-      cl.account_info()
-      cl.dump_settings(session_file)
-      log(f"✅ تم تحميل وتفعيل الجلسة من الملف: {username}")
+      try:
+        cl.account_info()
+        cl.dump_settings(session_file)
+        log(f"✅ تم تحميل وتفعيل الجلسة بنجاح: {username}")
+      except Exception as info_err:
+        log(
+            f"⚠️ تم تحميل الجلسة لـ [{username}] لكن فحص account_info أعطى:"
+            f" {info_err}"
+        )
 
     elif sessionid:
       cl.login_by_sessionid(sessionid)
