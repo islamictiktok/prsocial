@@ -1,0 +1,30 @@
+{
+  "uuids": {
+    "phone_id": "17eb82c8-4675-4c53-bddc-1ae741bf6c89",
+    "uuid": "10575171-51ff-40b2-b450-e3d8902e6fa5",
+    "client_session_id": "ab9db353-f741-4776-932e-10c218f663b0",
+    "advertising_id": "cef02d6e-a22a-4439-8b11-6f01f5cee41c",
+    "android_device_id": "android-56a98eda52354528",
+    "request_id": "7efb6307-3efa-4080-85f7-8a5db70c27cf",
+    "tray_session_id": "9adfa3b6-5f6e-4f35-bb30-ad078d32212b"
+  },
+  "cookies": {
+    "sessionid": "54817229516%3Akl9uyC3MnuHJgQ%3A4%3AAYlck9u0j5hy9X6uZjchWdk5agod3aaZg_-6q5QddQ",
+    "csrftoken": "uH4fd7H0UDI7Z5KpoLKxRG3TXx1r6W85",
+    "ds_user_id": "54817229516"
+  },
+  "last_login": 0,
+  "device_settings": {
+    "app_version": "269.0.0.18.75",
+    "android_version": 29,
+    "android_release": "10",
+    "dpi": "420dpi",
+    "resolution": "1080x1920",
+    "manufacturer": "OnePlus",
+    "device": "devonf",
+    "model": "HD1910",
+    "cpu": "qcom",
+    "version_code": "314665256"
+  },
+  "user_agent": "Instagram 269.0.0.18.75 Android (29/10; 420dpi; 1080x1920; OnePlus; HD1910; devonf; qcom; en_US; 314665256)"
+}
