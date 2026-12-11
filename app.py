@@ -33,7 +33,7 @@ WORKER_STATS = {
 
 # قواميس الحالة داخل العامل
 ig_clients = {}          # username -> IgInstaSession
-account_pause = {}       # username -> timestamp (إيقاف مؤقت)
+account_pause = {}       # username -> timestamp (إيقاف مؤقت بسبب account_limit/paused)
 service_cooldowns = {}   # service_id -> timestamp (تبريد بعد empty/flood)
 
 
@@ -67,7 +67,7 @@ def pr_post(path, payload=None):
 
 
 class IgInstaSession:
-    """غلاف instagrapi مع دعم التحقق التدريجي من الجلسة."""
+    """غلاف instagrapi مع التحقق التدريجي من الجلسة."""
 
     def __init__(self, username, session_data, proxy=""):
         self.username = username.strip().lower()
@@ -108,7 +108,7 @@ class IgInstaSession:
             except Exception as e:
                 log(f"⚠️ [{self.username}] saved_settings_invalid: {type(e).__name__}: {str(e)[:160]}")
 
-        # 2) sessionid (قد يفشل من IP مركز بيانات)
+        # 2) sessionid (قد يفشل من IP مركز بيانات بخطأ 467)
         if self.sessionid:
             try:
                 self.cl.login_by_sessionid(self.sessionid)
@@ -160,6 +160,7 @@ class IgInstaSession:
 
 
 def load_account_session(acc):
+    """يحمل جلسة الحساب محليًا (لا يتصل بـ PR.SOCIAL هنا)."""
     username = acc["username"].strip().lower()
     proxy = (acc.get("proxy") or "").strip()
     inline_sessionid = (acc.get("sessionid") or "").strip()
@@ -191,22 +192,63 @@ def load_account_session(acc):
     return True
 
 
+def get_linked_accounts():
+    """يجلب الحسابات المرتبطة حاليًا من PR.SOCIAL."""
+    _, data = pr_get("/accounts", {"platform": "instagram"})
+    linked = set()
+    if isinstance(data, dict) and "error" not in data:
+        for a in data.get("accounts", []):
+            uname = (a.get("username") or "").strip().lower()
+            if uname:
+                linked.add(uname)
+    return linked
+
+
+def add_accounts_with_retry(usernames, max_attempts=3):
+    """يضيف الحسابات مع إعادة محاولة عند flood."""
+    if not usernames:
+        return
+    for attempt in range(1, max_attempts + 1):
+        _, res = pr_post(
+            "/accounts/add",
+            {"platform": "instagram", "usernames": usernames},
+        )
+        if isinstance(res, dict) and res.get("error") == "flood":
+            wait = int(res.get("retry_after", 60))
+            log(f"🌊 flood عند /accounts/add (محاولة {attempt}/{max_attempts})، انتظر {wait}s")
+            if attempt < max_attempts:
+                time.sleep(wait + 2)
+                continue
+        log(f"نتيجة ربط الحسابات في PR.SOCIAL: {res}")
+        return
+
+
 def init_all_accounts():
-    active_usernames = []
+    """يحمّل الجلسات، ثم يضيف فقط الحسابات غير المرتبطة مسبقًا."""
+    # 1) حمّل الجلسات محليًا
+    loaded_usernames = []
     for acc in ACCOUNTS_CONFIG:
         if acc.get("username"):
             if load_account_session(acc):
-                active_usernames.append(acc["username"].strip().lower())
+                loaded_usernames.append(acc["username"].strip().lower())
             time.sleep(2)
 
-    if active_usernames:
-        _, res = pr_post(
-            "/accounts/add",
-            {"platform": "instagram", "usernames": active_usernames},
-        )
-        log(f"نتيجة ربط الحسابات في PR.SOCIAL: {res}")
-    else:
-        log("⚠️ لم يتم ربط أي حساب، تحقق من بيانات الاعتماد.")
+    if not loaded_usernames:
+        log("⚠️ لم يتم تحميل أي جلسة، تحقق من بيانات الاعتماد.")
+        return
+
+    # 2) اجلب الحسابات المرتبطة حاليًا من PR.SOCIAL
+    already_linked = get_linked_accounts()
+    log(f"📋 حسابات مرتبطة في PR.SOCIAL: {len(already_linked)} ({sorted(already_linked)})")
+
+    # 3) أضف فقط الجديد
+    to_add = [u for u in loaded_usernames if u not in already_linked]
+    if not to_add:
+        log("✅ كل الحسابات مرتبطة بالفعل، لا حاجة لإعادة الإضافة")
+        return
+
+    log(f"➕ إضافة {len(to_add)} حساب جديد: {to_add}")
+    add_accounts_with_retry(to_add)
 
 
 def execute_ig_task(username, action, url):
@@ -229,7 +271,7 @@ def execute_ig_task(username, action, url):
 
 
 def classify_failure(reason):
-    """يرجع: 'cancel' للرابط المعطّل، 'ignore' للمؤقت، 'drop' لتجاهل تام، 'account_limit'، 'account_paused'."""
+    """يصنف الفشل: cancel / ignore / drop / account_limit."""
     r = (reason or "").lower()
     if "account_limit" in r or "account_paused" in r:
         return "account_limit"
@@ -244,13 +286,13 @@ def classify_failure(reason):
 
 
 def report_single(order_id, account):
-    """يرسل تقريراً لمهمة واحدة فوراً (يلتزم بمهلة 600 ثانية)."""
+    """يرسل تقريرًا لمهمة واحدة فورًا (يلتزم بمهلة 600 ثانية)."""
     try:
         _, res = pr_post("/report", {"reports": [{"order_id": order_id, "account": account}]})
         if isinstance(res, dict):
             err = res.get("error")
             if err in ("completion_not_registered", "order_not_taken"):
-                return True  # ليس خطأ حقيقياً، الطلب أُغلق/انتهت مهلته
+                return True  # ليس خطأ حقيقيًا
             if err:
                 log(f"⚠️ report error ({order_id}): {err}")
                 return False
@@ -261,7 +303,7 @@ def report_single(order_id, account):
 
 
 def handle_unconfirmed_accounts():
-    """يعالج تأكيد حسابات إنستغرام وفق توثيق /accounts/confirm."""
+    """يعالج تأكيد الحسابات وفق توثيق /accounts/confirm."""
     _, data = pr_get("/accounts/confirm")
     if not isinstance(data, dict) or not data.get("required"):
         return
@@ -276,14 +318,12 @@ def handle_unconfirmed_accounts():
         if uname not in ig_clients:
             continue
 
-        # checking / failed: انتظر retry_after
         if state in ("checking", "failed"):
             if retry_after and retry_after > 0:
                 account_pause[uname] = time.time() + retry_after
             log(f"⏳ [{uname}] state={state}، انتظر {retry_after}s")
             continue
 
-        # none / waiting: طلب post_url إذا لزم
         if state in ("none", "waiting") or not post_url:
             _, post_data = pr_get("/accounts/confirm", {"usernames": uname, "post": "1"})
             if isinstance(post_data, dict):
@@ -293,14 +333,8 @@ def handle_unconfirmed_accounts():
                         break
 
         if not post_url:
-            log(f"⏳ [{uname}] لا يوجد post_url بعد (state={state})، سنحاول لاحقاً")
+            log(f"⏳ [{uname}] لا يوجد post_url بعد (state={state})، سنحاول لاحقًا")
             continue
-
-        # تحقق من until (الموعد النهائي)
-        until = acc.get("until")
-        if until and isinstance(until, str):
-            # يمكن تحويلها إلى timestamp إذا لزم، لكن نكتفي بالتحقق البسيط
-            pass
 
         log(f"🧪 تأكيد حساب [{uname}] عبر لايك على منشور النظام (how={how})")
         execute_ig_task(uname, "like", post_url)
@@ -333,7 +367,7 @@ def worker_loop():
                 handle_unconfirmed_accounts()
                 last_confirm_check = time.time()
 
-            # 2) تحديث الخدمات كل 5 دقائق أو عند الحاجة
+            # 2) تحديث الخدمات كل 5 دقائق
             if time.time() - last_services_refresh > 300 or not cached_services:
                 _, srv_data = pr_get("/services")
                 cached_services = [
@@ -353,7 +387,6 @@ def worker_loop():
                 action = srv["action"]
                 delay = max(int(srv.get("delay", 15)), 15)
 
-                # احترام cooldown الخدمة بعد empty/flood
                 if service_cooldowns.get(service_id, 0) > time.time():
                     continue
 
@@ -380,14 +413,13 @@ def worker_loop():
                         time.sleep(30)
                     continue
 
-                # معالجة skipped (حسابات موقوفة مؤقتاً)
+                # معالجة skipped (حسابات موقوفة مؤقتًا)
                 for sk in batch.get("skipped", []):
                     uname = sk.get("account") or sk.get("username")
                     retry_after = sk.get("retry_after", 300)
                     if uname:
                         account_pause[uname] = time.time() + int(retry_after)
 
-                # معالجة not_confirmed / checking
                 if batch.get("not_confirmed", 0) > 0:
                     log(f"ℹ️ يوجد {batch['not_confirmed']} حساب غير مؤكد لهذه الخدمة")
                 if batch.get("checking", 0) > 0:
@@ -397,13 +429,12 @@ def worker_loop():
                 if not orders:
                     continue
 
-                # 3) نفّذ وأبلغ فوراً بعد كل مهمة
+                # 3) نفّذ وأبلغ فورًا بعد كل مهمة
                 for item in orders:
                     order_id = item["order_id"]
                     url = item["url"]
                     account = item["account"]
 
-                    # تخطي الحسابات الموقوفة مؤقتاً
                     if account_pause.get(account, 0) > time.time():
                         pr_get("/ignore", {"order_id": order_id, "account_identity": account})
                         continue
@@ -422,7 +453,6 @@ def worker_loop():
                     elif decision == "ignore":
                         pr_get("/ignore", {"order_id": order_id, "account_identity": account})
                     elif decision == "account_limit":
-                        # استخراج retry_after من الرسالة إن أمكن، وإلا 300 ثانية
                         m = re.search(r"retry_after[=:]\s*(\d+)", reason or "")
                         wait = int(m.group(1)) if m else 300
                         account_pause[account] = time.time() + wait
@@ -431,11 +461,11 @@ def worker_loop():
                     elif decision == "drop":
                         log(f"🛑 [{account}] يبدو أنه فقد الجلسة، إزالته من العامل")
                         ig_clients.pop(account, None)
-                        break  # أوقف معالجة هذه الدفعة
+                        break
 
                     time.sleep(delay + random.uniform(2, 6))
 
-                time.sleep(5)  # استراحة قصيرة بين الخدمات
+                time.sleep(5)
 
         except Exception as e:
             log(f"خطأ في حلقة العمل: {type(e).__name__}: {e}")
