@@ -1,16 +1,17 @@
 import json
 import os
+import random
+import re
 import threading
 import time
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify
-from instagrapi import Client
-from instagrapi.exceptions import ClientError, LoginRequired, PleaseWaitFewMinutes
 import requests
 
 API_TOKEN = os.getenv("PR_API_TOKEN", "").strip()
 BASE_URL = "https://api.pr.social/api/v1"
+IG_WEB_APP_ID = "936619743392459"
 
 DEFAULT_ACCOUNTS = []
 ACCOUNTS_CONFIG = json.loads(
@@ -59,67 +60,205 @@ def pr_post(path, payload=None):
     return 500, {"error": str(e)}
 
 
+class IgWebSession:
+
+  def __init__(self, username, session_data, proxy=""):
+    self.username = username.strip().lower()
+    self.proxy = (proxy or "").strip()
+    self.session = requests.Session()
+    if self.proxy:
+      self.session.proxies = {"http": self.proxy, "https": self.proxy}
+
+    cookies = (
+        session_data.get("cookies", {}) if isinstance(session_data, dict) else {}
+    )
+    self.sessionid = (cookies.get("sessionid") or "").strip()
+    self.csrftoken = (cookies.get("csrftoken") or "").strip()
+    self.ds_user_id = (cookies.get("ds_user_id") or "").strip()
+
+    if not self.ds_user_id and ":" in self.sessionid:
+      prefix = self.sessionid.split(":", 1)[0]
+      if prefix.isdigit():
+        self.ds_user_id = prefix
+
+    for k, v in cookies.items():
+      if v:
+        self.session.cookies.set(str(k), str(v), domain=".instagram.com")
+
+    self.session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "X-IG-App-ID": IG_WEB_APP_ID,
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+        "Origin": "https://www.instagram.com",
+    })
+    self._sync_csrf()
+
+  def _sync_csrf(self):
+    cookie_csrf = self.session.cookies.get(
+        "csrftoken", domain=".instagram.com"
+    )
+    if cookie_csrf:
+      self.csrftoken = cookie_csrf
+    if self.csrftoken:
+      self.session.headers["X-CSRFToken"] = self.csrftoken
+
+  def _request(self, method, url, **kwargs):
+    self._sync_csrf()
+    resp = self.session.request(method, url, timeout=25, **kwargs)
+    self._sync_csrf()
+    return resp
+
+  def validate(self):
+    if not self.sessionid:
+      return False, "missing_sessionid"
+    r = self._request(
+        "GET", "https://www.instagram.com/api/v1/accounts/current_user/?edit=true"
+    )
+    if r.status_code == 200:
+      try:
+        data = r.json()
+        user = data.get("user") or {}
+        if user.get("username"):
+          return True, f"ok (@{user.get('username')})"
+      except Exception:
+        pass
+    return False, f"http_{r.status_code}: {r.text[:160]}"
+
+  @staticmethod
+  def extract_shortcode(url):
+    m = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url or "")
+    return m.group(1) if m else None
+
+  @staticmethod
+  def extract_target_username(url):
+    path = urlparse(url or "").path.strip("/")
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+      return None
+    if parts[0] in ("p", "reel", "tv", "reels", "stories", "explore"):
+      return None
+    return parts[0].lstrip("@")
+
+  def get_media_id_from_url(self, url):
+    shortcode = self.extract_shortcode(url)
+    if not shortcode:
+      return None, "invalid_media_url"
+
+    # محاولة عبر graphql أو صفحة المنشور لاستخراج media_id
+    r = self._request("GET", f"https://www.instagram.com/p/{shortcode}/")
+    if r.status_code == 200:
+      m = re.search(r'"media_id"\s*:\s*"(\d+)"', r.text)
+      if m:
+        return m.group(1), None
+      m2 = re.search(r'"id"\s*:\s*"(\d+)"', r.text)
+      if m2:
+        return m2.group(1), None
+
+    return None, f"media_id_not_found (http_{r.status_code})"
+
+  def get_user_id_from_username(self, target_username):
+    r = self._request(
+        "GET",
+        "https://www.instagram.com/api/v1/users/web_profile_info/",
+        params={"username": target_username},
+    )
+    if r.status_code == 200:
+      try:
+        data = r.json()
+        user = (data.get("data") or {}).get("user") or {}
+        if user.get("id"):
+          return str(user["id"]), None
+      except Exception as e:
+        return None, f"parse_error: {e}"
+    return None, f"user_lookup_failed (http_{r.status_code}: {r.text[:140]})"
+
+  def like_url(self, url):
+    media_id, err = self.get_media_id_from_url(url)
+    if not media_id:
+      return False, err
+
+    r = self._request(
+        "POST",
+        f"https://www.instagram.com/api/v1/web/likes/{media_id}/like/",
+    )
+    if r.status_code == 200:
+      try:
+        j = r.json()
+        if j.get("status") == "ok":
+          return True, "ok"
+      except Exception:
+        pass
+    return False, f"like_failed (http_{r.status_code}: {r.text[:160]})"
+
+  def follow_url(self, url):
+    target_user = self.extract_target_username(url)
+    if not target_user:
+      return False, "invalid_profile_url"
+
+    user_id, err = self.get_user_id_from_username(target_user)
+    if not user_id:
+      return False, err
+
+    r = self._request(
+        "POST",
+        f"https://www.instagram.com/api/v1/friendships/create/{user_id}/",
+    )
+    if r.status_code == 200:
+      try:
+        j = r.json()
+        if j.get("status") == "ok":
+          return True, "ok"
+      except Exception:
+        pass
+    return False, f"follow_failed (http_{r.status_code}: {r.text[:160]})"
+
+
 ig_clients = {}
 
 
-def login_with_session(acc):
+def load_account_session(acc):
   username = acc["username"].strip().lower()
-  sessionid = acc.get("sessionid", "").strip()
-  proxy = acc.get("proxy", "").strip()
-
-  cl = Client()
-  cl.delay_range = [2, 5]
-  if proxy:
-    cl.set_proxy(proxy)
-
+  proxy = (acc.get("proxy") or "").strip()
+  inline_sessionid = (acc.get("sessionid") or "").strip()
   session_file = os.path.join(SESSIONS_DIR, f"{username}.json")
 
-  try:
-    if os.path.exists(session_file):
-      cl.load_settings(session_file)
-      try:
-        cl.account_info()
-        cl.dump_settings(session_file)
-        log(f"✅ تم تحميل وتفعيل الجلسة بنجاح: {username}")
-      except Exception as info_err:
-        log(
-            f"⚠️ تم تحميل الجلسة لـ [{username}] لكن فحص account_info أعطى:"
-            f" {info_err}"
-        )
+  session_data = {}
+  if os.path.exists(session_file):
+    with open(session_file, "r", encoding="utf-8") as f:
+      session_data = json.load(f)
 
-    elif sessionid:
-      cl.login_by_sessionid(sessionid)
-      cl.dump_settings(session_file)
-      log(f"✅ تم الدخول عبر sessionid وحفظ الجلسة: {username}")
+  if inline_sessionid:
+    session_data.setdefault("cookies", {})["sessionid"] = inline_sessionid
 
-    else:
-      raise Exception("لا يوجد ملف جلسة ولا sessionid لهذا الحساب")
+  client = IgWebSession(username, session_data, proxy=proxy)
+  ok, info = client.validate()
+  if ok:
+    log(f"✅ جلسة ويب صالحة لـ [{username}]: {info}")
+  else:
+    log(
+        f"⚠️ جلسة [{username}] لم تمرر فحص current_user ({info}) - سيتم إبقاءها"
+        " للاختبار"
+    )
 
-    ig_clients[username] = cl
-    if username not in WORKER_STATS["logged_in_accounts"]:
-      WORKER_STATS["logged_in_accounts"].append(username)
-    WORKER_STATS["failed_logins"].pop(username, None)
-    return True
-
-  except LoginRequired:
-    err = "الكوكيز أو الجلسة منتهية الصلاحية (LoginRequired) - جدد الكوكيز"
-    log(f"❌ [{username}] {err}")
-    WORKER_STATS["failed_logins"][username] = err
-  except Exception as e:
-    err = str(e)
-    log(f"❌ فشل تفعيل جلسة [{username}]: {err}")
-    WORKER_STATS["failed_logins"][username] = err
-
-  return False
+  ig_clients[username] = client
+  if username not in WORKER_STATS["logged_in_accounts"]:
+    WORKER_STATS["logged_in_accounts"].append(username)
+  WORKER_STATS["failed_logins"].pop(username, None)
+  return True
 
 
 def init_all_accounts():
   active_usernames = []
   for acc in ACCOUNTS_CONFIG:
     if acc.get("username"):
-      if login_with_session(acc):
+      if load_account_session(acc):
         active_usernames.append(acc["username"].strip().lower())
-      time.sleep(3)
+      time.sleep(2)
 
   if active_usernames:
     _, res = pr_post(
@@ -129,59 +268,28 @@ def init_all_accounts():
     log(f"نتيجة ربط الحسابات في PR.SOCIAL: {res}")
 
 
-def extract_username_from_url(url):
-  path = urlparse(url).path.strip("/")
-  parts = [p for p in path.split("/") if p]
-  return parts[0] if parts else None
-
-
 def execute_ig_task(username, action, url):
-  cl = ig_clients.get(username)
-  if not cl:
+  client = ig_clients.get(username)
+  if not client:
     return False, "not_logged_in"
 
-  session_file = os.path.join(SESSIONS_DIR, f"{username}.json")
-
-  try:
-    if action == "like":
-      media_pk = cl.media_pk_from_url(url)
-      media_id = cl.media_id(media_pk)
-      cl.media_like(media_id)
-      cl.dump_settings(session_file)
-      log(f"❤️ [{username}] لايك على: {url}")
+  if action == "like":
+    ok, reason = client.like_url(url)
+    if ok:
+      log(f"❤️ [{username}] لايك ناجح على: {url}")
       return True, "ok"
+    log(f"❌ [{username}] فشل لايك ({url}) -> {reason}")
+    return False, reason
 
-    elif action == "follow":
-      target_user = extract_username_from_url(url)
-      if not target_user:
-        return False, "bad_url"
-      user_id = cl.user_id_from_username(target_user)
-      cl.user_follow(user_id)
-      cl.dump_settings(session_file)
-      log(f"➕ [{username}] متابعة لـ: {target_user}")
+  if action == "follow":
+    ok, reason = client.follow_url(url)
+    if ok:
+      log(f"➕ [{username}] متابعة ناجحة لـ: {url}")
       return True, "ok"
+    log(f"❌ [{username}] فشل متابعة ({url}) -> {reason}")
+    return False, reason
 
-    return False, "unsupported_action"
-
-  except LoginRequired:
-    log(f"⚠️ انتهت صلاحية كوكيز [{username}]!")
-    WORKER_STATS["failed_logins"][username] = "انتهت الجلسة - تحتاج تحديث الكوكيز"
-    ig_clients.pop(username, None)
-    return False, "login_required"
-
-  except PleaseWaitFewMinutes:
-    log(f"⏳ إنستغرام طلب الانتظار لحساب [{username}]")
-    return False, "ig_rate_limit"
-
-  except ClientError as e:
-    err_str = str(e).lower()
-    if "not found" in err_str or "private" in err_str or "404" in err_str:
-      return False, "broken_link"
-    return False, "client_error"
-
-  except Exception as e:
-    log(f"❌ خطأ تنفيذ [{username}]: {e}")
-    return False, "unknown_error"
+  return False, "unsupported_action"
 
 
 def handle_unconfirmed_accounts():
@@ -220,7 +328,7 @@ def worker_loop():
 
   if not ig_clients:
     WORKER_STATS["status"] = "stopped_no_accounts"
-    log("🛑 لا توجد جلسات نشطة. تأكد من ملف الجلسة أو IG_ACCOUNTS.")
+    log("🛑 لا توجد جلسات نشطة.")
     return
 
   WORKER_STATS["status"] = "running"
@@ -228,12 +336,6 @@ def worker_loop():
 
   while True:
     try:
-      if not ig_clients:
-        WORKER_STATS["status"] = "all_sessions_expired"
-        log("🛑 انتهت صلاحية جميع الجلسات.")
-        time.sleep(120)
-        continue
-
       if time.time() - last_confirm_check > 300:
         handle_unconfirmed_accounts()
         last_confirm_check = time.time()
@@ -254,7 +356,7 @@ def worker_loop():
       for srv in services:
         service_id = srv["service_id"]
         action = srv["action"]
-        delay = max(srv.get("delay", 15), 15)
+        delay = max(srv.get("delay", 15), random.randint(18, 28))
 
         count = min(len(ig_clients) * 2, 50)
         _, batch = pr_post(
@@ -284,7 +386,7 @@ def worker_loop():
             WORKER_STATS["tasks_completed"] += 1
           else:
             WORKER_STATS["tasks_failed"] += 1
-            if reason == "broken_link":
+            if "not_found" in reason or "invalid" in reason:
               pr_get(
                   "/cancel", {"order_id": order_id, "account_identity": account}
               )
@@ -293,7 +395,7 @@ def worker_loop():
                   "/ignore", {"order_id": order_id, "account_identity": account}
               )
 
-          time.sleep(delay)
+          time.sleep(delay + random.uniform(2, 6))
 
         if reports:
           _, rep_res = pr_post("/report", {"reports": reports})
