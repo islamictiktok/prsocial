@@ -61,13 +61,9 @@ def pr_post(path, payload=None):
 
 
 class IgInstaSession:
-    """غلاف يستخدم instagrapi (Mobile API) بدلاً من طلبات الويب.
-    لا يعاني من مشكلة useragent/TLS fingerprint."""
-
     def __init__(self, username, session_data, proxy=""):
         self.username = username.strip().lower()
         self.proxy = (proxy or "").strip()
-
         cookies = session_data.get("cookies", {}) if isinstance(session_data, dict) else {}
         self.sessionid = (cookies.get("sessionid") or "").strip()
         self.password = (session_data.get("password") or "").strip() if isinstance(session_data, dict) else ""
@@ -95,6 +91,16 @@ class IgInstaSession:
             log(f"⚠️ فشل حفظ الإعدادات [{self.username}]: {e}")
 
     def validate(self):
+        # 1) تحقق من الإعدادات المحفوظة أولاً — يمنع تكرار تسجيل الدخول في كل تشغيل
+        if os.path.exists(self.settings_file):
+            try:
+                info = self.cl.account_info()
+                if info and info.username:
+                    return True, f"ok_saved_settings (@{info.username}, pk={info.pk})"
+            except Exception as e:
+                log(f"⚠️ [{self.username}] saved_settings_invalid: {type(e).__name__}: {str(e)[:160]}")
+
+        # 2) sessionid
         if self.sessionid:
             try:
                 self.cl.login_by_sessionid(self.sessionid)
@@ -104,6 +110,7 @@ class IgInstaSession:
             except Exception as e:
                 log(f"⚠️ [{self.username}] sessionid_failed: {type(e).__name__}: {str(e)[:200]}")
 
+        # 3) كلمة المرور كخيار أخير
         if self.password:
             try:
                 self.cl.login(self.username, self.password)
@@ -128,9 +135,7 @@ class IgInstaSession:
         try:
             pk = self.cl.media_pk_from_url(url)
             ok = self.cl.media_like(pk)
-            if ok:
-                return True, "ok"
-            return False, "like_returned_false"
+            return (True, "ok") if ok else (False, "like_returned_false")
         except Exception as e:
             return False, f"like_failed: {type(e).__name__}: {str(e)[:150]}"
 
@@ -141,9 +146,7 @@ class IgInstaSession:
         try:
             uid = self.cl.user_id_from_username(target)
             ok = self.cl.user_follow(uid)
-            if ok:
-                return True, "ok"
-            return False, "follow_returned_false"
+            return (True, "ok") if ok else (False, "follow_returned_false")
         except Exception as e:
             return False, f"follow_failed: {type(e).__name__}: {str(e)[:150]}"
 
@@ -208,45 +211,80 @@ def execute_ig_task(username, action, url):
 
     if action == "like":
         ok, reason = client.like_url(url)
-        if ok:
-            log(f"❤️ [{username}] لايك ناجح على: {url}")
-            return True, "ok"
-        log(f"❌ [{username}] فشل لايك ({url}) -> {reason}")
-        return False, reason
-
-    if action == "follow":
+    elif action == "follow":
         ok, reason = client.follow_url(url)
-        if ok:
-            log(f"➕ [{username}] متابعة ناجحة لـ: {url}")
-            return True, "ok"
-        log(f"❌ [{username}] فشل متابعة ({url}) -> {reason}")
-        return False, reason
+    else:
+        return False, "unsupported_action"
 
-    return False, "unsupported_action"
+    if ok:
+        log(f"✅ [{username}] {action} ناجح: {url}")
+        return True, "ok"
+    log(f"❌ [{username}] فشل {action} ({url}) -> {reason}")
+    return False, reason
+
+
+def classify_failure(reason):
+    """يرجع: 'cancel' للرابط المعطّل، 'ignore' للمؤقت، 'drop' لتجاهل تام."""
+    r = (reason or "").lower()
+    # رابط/منشور/حساب غير موجود فعلاً -> إلغاء الطلب
+    if any(k in r for k in (
+        "media_pk_failed", "media not found", "user_id_from_username", "user not found",
+        "404", "not_found", "invalid_profile_url",
+    )):
+        return "cancel"
+    # جلسة الحساب نفسها معطّلة -> لا تلمس الطلب (سيعود للطابور)
+    if any(k in r for k in ("not_logged_in", "login_required", "challenge_required")):
+        return "drop"
+    # كل ما عدا ذلك مؤقت -> أعده للطابور
+    return "ignore"
+
+
+def report_single(order_id, account):
+    """يُرسل تقريراً لمهمة واحدة فوراً (يلتزم بمهلة 10 دقائق)."""
+    try:
+        _, res = pr_post("/report", {"reports": [{"order_id": order_id, "account": account}]})
+        if isinstance(res, dict):
+            err = res.get("error")
+            if err in ("completion_not_registered", "order_not_taken"):
+                # الطلب أُغلق/سُحب — لا شيء لفعله
+                return True
+            if err:
+                log(f"⚠️ report error ({order_id}): {err}")
+                return False
+        return True
+    except Exception as e:
+        log(f"⚠️ report exception: {e}")
+        return False
 
 
 def handle_unconfirmed_accounts():
     _, data = pr_get("/accounts/confirm")
-    if not data.get("required"):
+    if not isinstance(data, dict) or not data.get("required"):
         return
 
     for acc in data.get("accounts", []):
         uname = acc.get("username")
         state = acc.get("state")
+        post_url = acc.get("post_url")
         if uname not in ig_clients:
             continue
 
-        if state in ("none", "failed"):
-            _, post_data = pr_get(
-                "/accounts/confirm", {"usernames": uname, "post": "1"}
-            )
-            for p_acc in post_data.get("accounts", []):
-                if p_acc.get("state") == "waiting" and p_acc.get("post_url"):
-                    log(f"🧪 تأكيد حساب [{uname}] عبر منشور النظام")
-                    execute_ig_task(uname, "like", p_acc["post_url"])
-                    time.sleep(10)
-        elif state == "waiting" and acc.get("post_url"):
-            execute_ig_task(uname, "like", acc["post_url"])
+        # إذا لم يوجد post_url، اطلبه من الخادم
+        if state in ("none", "failed") or not post_url:
+            _, post_data = pr_get("/accounts/confirm", {"usernames": uname, "post": "1"})
+            if isinstance(post_data, dict):
+                for p_acc in post_data.get("accounts", []):
+                    if p_acc.get("post_url"):
+                        post_url = p_acc["post_url"]
+                        break
+
+        if not post_url:
+            log(f"⏳ [{uname}] لا يوجد post_url بعد للتأكيد (state={state})، سنحاول لاحقاً")
+            continue
+
+        if state in ("none", "failed", "waiting"):
+            log(f"🧪 تأكيد حساب [{uname}] عبر لايك على منشور النظام")
+            execute_ig_task(uname, "like", post_url)
             time.sleep(10)
 
 
@@ -266,48 +304,60 @@ def worker_loop():
 
     WORKER_STATS["status"] = "running"
     last_confirm_check = 0
+    last_services_refresh = 0
+    cached_services = []
 
     while True:
         try:
+            # 1) تأكيد الحسابات كل 5 دقائق
             if time.time() - last_confirm_check > 300:
                 handle_unconfirmed_accounts()
                 last_confirm_check = time.time()
 
-            _, srv_data = pr_get("/services")
-            services = [
-                s
-                for s in srv_data.get("services", [])
-                if s.get("platform") == "instagram"
-                and s.get("action") in ("like", "follow")
-                and s.get("available", 0) > 0
-            ]
+            # 2) تحديث الخدمات كل 5 دقائق
+            if time.time() - last_services_refresh > 300 or not cached_services:
+                _, srv_data = pr_get("/services")
+                cached_services = [
+                    s for s in srv_data.get("services", [])
+                    if s.get("platform") == "instagram"
+                    and s.get("action") in ("like", "follow")
+                    and s.get("available", 0) > 0
+                ]
+                last_services_refresh = time.time()
 
-            if not services:
+            if not cached_services:
                 time.sleep(60)
                 continue
 
-            for srv in services:
+            for srv in cached_services:
                 service_id = srv["service_id"]
                 action = srv["action"]
-                delay = max(srv.get("delay", 15), random.randint(18, 28))
+                # delay من الخدمة هو الفاصل بين إجراءين لحساب واحد
+                delay = max(int(srv.get("delay", 15)), 15)
 
-                count = min(len(ig_clients) * 2, 50)
+                # احسب عدداً آمناً: (600s - هامش) / delay ، وبحد أقصى 20
+                safe_count = max(1, min(20, int((600 - 120) / max(delay, 5))))
+                count = min(len(ig_clients) * safe_count, safe_count)
+
                 _, batch = pr_post(
                     "/getOrders", {"service_id": service_id, "count": count}
                 )
 
-                if "error" in batch:
-                    err = batch["error"]
-                    wait_sec = batch.get("retry_after", 60)
-                    if err in ("flood", "empty"):
-                        time.sleep(min(wait_sec, 60))
+                if not isinstance(batch, dict) or "error" in batch:
+                    err = (batch or {}).get("error", "unknown")
+                    wait_sec = (batch or {}).get("retry_after", 60)
+                    if err in ("flood", "empty", "account_check_pending"):
+                        time.sleep(min(int(wait_sec) if str(wait_sec).isdigit() else 60, 120))
+                    elif err in ("service_id_invalid", "service_unavailable", "server_error", "busy"):
+                        log(f"⚠️ getOrders error: {err} — سننتظر")
+                        time.sleep(30)
                     continue
 
                 orders = batch.get("orders", [])
                 if not orders:
                     continue
 
-                reports = []
+                # 3) نفّذ وأبلغ فوراً بعد كل مهمة (يلتزم بمهلة 10 دقائق)
                 for item in orders:
                     order_id = item["order_id"]
                     url = item["url"]
@@ -315,23 +365,29 @@ def worker_loop():
 
                     success, reason = execute_ig_task(account, action, url)
                     if success:
-                        reports.append({"order_id": order_id, "account": account})
-                        WORKER_STATS["tasks_completed"] += 1
-                    else:
-                        WORKER_STATS["tasks_failed"] += 1
-                        if "not_found" in reason or "invalid" in reason:
-                            pr_get("/cancel", {"order_id": order_id, "account_identity": account})
-                        else:
-                            pr_get("/ignore", {"order_id": order_id, "account_identity": account})
+                        if report_single(order_id, account):
+                            WORKER_STATS["tasks_completed"] += 1
+                        continue
+
+                    WORKER_STATS["tasks_failed"] += 1
+                    decision = classify_failure(reason)
+                    if decision == "cancel":
+                        pr_get("/cancel", {"order_id": order_id, "account_identity": account})
+                    elif decision == "ignore":
+                        pr_get("/ignore", {"order_id": order_id, "account_identity": account})
+                    # decision == "drop" -> لا شيء
+
+                    # إذا كانت المشكلة في الحساب نفسه، أوقف معالجته مؤقتاً
+                    if decision == "drop":
+                        log(f"🛑 [{account}] يبدو أنه فقد الجلسة، تخطي الطلبات المتبقية له")
+                        break
 
                     time.sleep(delay + random.uniform(2, 6))
 
-                if reports:
-                    _, rep_res = pr_post("/report", {"reports": reports})
-                    log(f"💰 تم إرسال التقرير ({len(reports)} مهام): {rep_res}")
+                time.sleep(5)  # استراحة قصيرة بين الخدمات
 
         except Exception as e:
-            log(f"خطأ في حلقة العمل: {e}")
+            log(f"خطأ في حلقة العمل: {type(e).__name__}: {e}")
             time.sleep(30)
 
 
@@ -353,7 +409,7 @@ def check_api():
     if not API_TOKEN:
         return jsonify({"ok": False, "error": "PR_API_TOKEN is not set"}), 400
     code, data = pr_get("/services")
-    if "error" in data:
+    if not isinstance(data, dict) or "error" in data:
         return jsonify({"ok": False, "api_response": data}), 200
     ig_srvs = [s for s in data.get("services", []) if s.get("platform") == "instagram"]
     return jsonify({
