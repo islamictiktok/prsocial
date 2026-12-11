@@ -54,6 +54,7 @@ account_pause = {}              # username -> timestamp
 confirm_probe_pause = {}        # username -> timestamp; only throttles post=1 probes
 service_cooldowns = {}          # service_id -> timestamp
 state_tracking = {}             # username -> (state, since_ts)
+account_confirmation_info = {}   # username -> latest state/how/retry_after from /accounts/confirm
 confirmation_posts_done = {}     # username -> last confirmation post successfully liked
 pending_reports = []            # persisted assignments awaiting /report
 
@@ -652,6 +653,11 @@ def handle_unconfirmed_accounts(like_service_available=False):
         if not username or username not in ig_clients:
             continue
 
+        account_confirmation_info[username] = {
+            "state": state,
+            "how": how,
+            "retry_after": retry_after,
+        }
         _track_state(username, state)
 
         if state == "confirmed":
@@ -799,15 +805,23 @@ def handle_getorders_error(service, batch):
         log(f"⏳ {error} للخدمة {service_id}؛ احترام retry_after={wait}s")
 
     elif error == "account_not_confirmed":
-        confirmation = batch.get("confirm") or {}
-        state = confirmation.get("state", "unknown")
-        how = confirmation.get("how", "unknown")
-        wait = retry_seconds(confirmation, default=wait)
+        server_confirmation = batch.get("confirm")
+        if not isinstance(server_confirmation, dict):
+            server_confirmation = {}
+
+        # /getOrders may omit the nested confirm object. In that case,
+        # use the latest authoritative snapshot from GET /accounts/confirm.
+        known = next(iter(account_confirmation_info.values()), {})
+        state = server_confirmation.get("state") or known.get("state", "unknown")
+        how = server_confirmation.get("how") or known.get("how", "unknown")
+        retry_source = server_confirmation if server_confirmation.get("retry_after") else known
+        wait = retry_seconds(retry_source, default=wait)
         service_cooldowns[service_id] = time.time() + wait
         log(
             f"⏳ account_not_confirmed للخدمة {service_id}; "
-            f"state={state}, how={how}, retry={wait}s. "
-            "سيتم إعطاء الأولوية لخدمات Like."
+            f"state={state}, how={how}, retry={wait}s; "
+            f"confirm_in_response={'yes' if bool(batch.get('confirm')) else 'no'}. "
+            "سيتم إعطاء الأولوية لخدمة Like."
         )
 
     elif error == "account_check_pending":
@@ -979,9 +993,10 @@ def worker_loop():
 
                 if status != 200 or not isinstance(batch, dict) or batch.get("error"):
                     batch_data = batch if isinstance(batch, dict) else {}
-                    if batch_data.get("error") == "empty":
-                        # /services may be cached; mark this service empty until the next refresh.
-                        service["available"] = 0
+                    # Keep the /services availability snapshot intact. An empty getOrders
+                    # response is temporary and must be retried after retry_after; setting
+                    # service["available"] = 0 here would suppress this service until the
+                    # next 300-second /services refresh.
                     result = handle_getorders_error(service, batch_data)
                     if result == "refresh_services":
                         refresh_needed = True
@@ -1003,7 +1018,23 @@ def worker_loop():
                     continue
 
                 if orders:
+                    log(
+                        f"📥 getOrders service={service_id}: "
+                        f"issued={batch.get('issued', len(orders))}, orders={len(orders)}"
+                    )
                     process_orders(service, orders)
+                else:
+                    # Some API responses may be HTTP 200 without an explicit error
+                    # while still containing no orders. Treat that as a temporary
+                    # empty result and respect retry_after when supplied.
+                    wait = retry_seconds(batch, default=60)
+                    service_cooldowns[service_id] = time.time() + wait
+                    log(
+                        f"ℹ️ getOrders بدون مهام للخدمة {service_id}; "
+                        f"issued={batch.get('issued', 0)}, "
+                        f"not_confirmed={not_confirmed}, checking={checking}, "
+                        f"keys={','.join(sorted(batch.keys()))}; انتظار {wait}s"
+                    )
 
             if refresh_needed:
                 services = []
