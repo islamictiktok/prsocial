@@ -3,29 +3,16 @@ import os
 import threading
 import time
 from urllib.parse import urlparse
+
 from flask import Flask, jsonify
 from instagrapi import Client
-from instagrapi.exceptions import (
-    ClientError,
-    LoginRequired,
-    PleaseWaitFewMinutes,
-)
+from instagrapi.exceptions import ClientError, LoginRequired, PleaseWaitFewMinutes
 import requests
 
-API_TOKEN = os.getenv("PR_API_TOKEN", "prsa_YOUR_API_KEY")
+API_TOKEN = os.getenv("PR_API_TOKEN", "").strip()
 BASE_URL = "https://api.pr.social/api/v1"
 
-# ضع في متغير البيئة IG_ACCOUNTS قائمة الحسابات باستخدام sessionid أو ملف الجلسة
-# مثال:
-# [{"username": "user1", "sessionid": "12345678%3Aabcdef...", "proxy": ""}]
-DEFAULT_ACCOUNTS = [
-    {
-        "username": "YOUR_IG_USERNAME",
-        "sessionid": "YOUR_SESSION_ID_COOKIE",  # اتركه فارغاً إذا وضعت ملف username.json في مجلد ig_sessions
-        "proxy": "",
-    }
-]
-
+DEFAULT_ACCOUNTS = []
 ACCOUNTS_CONFIG = json.loads(
     os.getenv("IG_ACCOUNTS", json.dumps(DEFAULT_ACCOUNTS))
 )
@@ -34,6 +21,7 @@ os.makedirs(SESSIONS_DIR, exist_ok=True)
 
 WORKER_STATS = {
     "status": "starting",
+    "token_configured": bool(API_TOKEN),
     "logged_in_accounts": [],
     "failed_logins": {},
     "tasks_completed": 0,
@@ -87,16 +75,16 @@ def login_with_session(acc):
   session_file = os.path.join(SESSIONS_DIR, f"{username}.json")
 
   try:
-    # 1. الأولوية لملف الجلسة الكامل المولد من جهازك
     if os.path.exists(session_file):
       cl.load_settings(session_file)
-      cl.get_timeline_feed()  # التحقق من أن الجلسة صالحة
-      log(f"✅ تم تحميل الجلسة من الملف بنجاح: {username}")
+      # اختبار خفيف للجلسة دون استدعاء get_timeline_feed
+      cl.account_info()
+      cl.dump_settings(session_file)
+      log(f"✅ تم تحميل وتفعيل الجلسة من الملف: {username}")
 
-    # 2. أو الدخول عبر كوكيز sessionid
     elif sessionid:
       cl.login_by_sessionid(sessionid)
-      cl.dump_settings(session_file)  # حفظها كملف جلسة كامل للمرات القادمة
+      cl.dump_settings(session_file)
       log(f"✅ تم الدخول عبر sessionid وحفظ الجلسة: {username}")
 
     else:
@@ -123,7 +111,7 @@ def login_with_session(acc):
 def init_all_accounts():
   active_usernames = []
   for acc in ACCOUNTS_CONFIG:
-    if acc.get("username") and acc["username"] != "YOUR_IG_USERNAME":
+    if acc.get("username"):
       if login_with_session(acc):
         active_usernames.append(acc["username"].strip().lower())
       time.sleep(3)
@@ -147,11 +135,14 @@ def execute_ig_task(username, action, url):
   if not cl:
     return False, "not_logged_in"
 
+  session_file = os.path.join(SESSIONS_DIR, f"{username}.json")
+
   try:
     if action == "like":
       media_pk = cl.media_pk_from_url(url)
       media_id = cl.media_id(media_pk)
       cl.media_like(media_id)
+      cl.dump_settings(session_file)
       log(f"❤️ [{username}] لايك على: {url}")
       return True, "ok"
 
@@ -161,6 +152,7 @@ def execute_ig_task(username, action, url):
         return False, "bad_url"
       user_id = cl.user_id_from_username(target_user)
       cl.user_follow(user_id)
+      cl.dump_settings(session_file)
       log(f"➕ [{username}] متابعة لـ: {target_user}")
       return True, "ok"
 
@@ -199,7 +191,9 @@ def handle_unconfirmed_accounts():
       continue
 
     if state in ("none", "failed"):
-      _, post_data = pr_get("/accounts/confirm", {"usernames": uname, "post": "1"})
+      _, post_data = pr_get(
+          "/accounts/confirm", {"usernames": uname, "post": "1"}
+      )
       for p_acc in post_data.get("accounts", []):
         if p_acc.get("state") == "waiting" and p_acc.get("post_url"):
           log(f"🧪 تأكيد حساب [{uname}] عبر منشور النظام")
@@ -211,12 +205,17 @@ def handle_unconfirmed_accounts():
 
 
 def worker_loop():
+  if not API_TOKEN:
+    WORKER_STATS["status"] = "missing_api_token"
+    log("🛑 لم يتم ضبط PR_API_TOKEN في متغيرات البيئة.")
+    return
+
   WORKER_STATS["status"] = "loading_sessions"
   init_all_accounts()
 
   if not ig_clients:
     WORKER_STATS["status"] = "stopped_no_accounts"
-    log("🛑 لا توجد جلسات نشطة. تأكد من صحة sessionid أو ملف الجلسة.")
+    log("🛑 لا توجد جلسات نشطة. تأكد من ملف الجلسة أو IG_ACCOUNTS.")
     return
 
   WORKER_STATS["status"] = "running"
@@ -226,7 +225,7 @@ def worker_loop():
     try:
       if not ig_clients:
         WORKER_STATS["status"] = "all_sessions_expired"
-        log("🛑 انتهت صلاحية جميع الجلسات، يرجى تحديث الكوكيز.")
+        log("🛑 انتهت صلاحية جميع الجلسات.")
         time.sleep(120)
         continue
 
@@ -311,6 +310,24 @@ def index():
 @app.route("/health")
 def health():
   return jsonify({"ok": True})
+
+
+@app.route("/check-api")
+def check_api():
+  if not API_TOKEN:
+    return jsonify({"ok": False, "error": "PR_API_TOKEN is not set"}), 400
+  code, data = pr_get("/services")
+  if "error" in data:
+    return jsonify({"ok": False, "api_response": data}), 200
+  ig_srvs = [
+      s for s in data.get("services", []) if s.get("platform") == "instagram"
+  ]
+  return jsonify({
+      "ok": True,
+      "http_status": code,
+      "instagram_services_count": len(ig_srvs),
+      "instagram_services": ig_srvs,
+  })
 
 
 if __name__ == "__main__":
