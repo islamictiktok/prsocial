@@ -29,7 +29,7 @@ except Exception as exc:
 
 API_TIMEOUT = int(os.getenv("PR_API_TIMEOUT", "25"))
 SERVICE_REFRESH_SECONDS = int(os.getenv("SERVICE_REFRESH_SECONDS", "300"))
-CONFIRM_REFRESH_SECONDS = int(os.getenv("CONFIRM_REFRESH_SECONDS", "300"))
+CONFIRM_REFRESH_SECONDS = int(os.getenv("CONFIRM_REFRESH_SECONDS", "120"))
 MAX_BATCH_ORDERS = min(20, max(1, int(os.getenv("MAX_BATCH_ORDERS", "20"))))
 API_MIN_INTERVAL = max(1.0, float(os.getenv("API_MIN_INTERVAL", "1.05")))
 PENDING_REPORTS_FILE = Path(os.getenv("PENDING_REPORTS_FILE", "pending_reports.json"))
@@ -536,7 +536,6 @@ def report_single(order_id, account):
 
     outcome = outcomes[0]
     if outcome.get("ok") is True:
-        # For Instagram, status='on_check' is still an accepted report.
         return "ok", outcome.get("status", "accepted"), 0
 
     item_error = outcome.get("error", "unknown_report_error")
@@ -583,7 +582,6 @@ def process_pending_reports(force=False):
             save_pending_reports()
             continue
 
-        # Respect a server-provided retry_after where present; otherwise back off.
         backoff = 5 * (2 ** min(item["attempts"] - 1, 3))
         wait = server_wait if server_wait else backoff
         item["next_attempt_at"] = now + wait
@@ -683,16 +681,13 @@ def handle_unconfirmed_accounts(like_service_available=False):
         if state in ("none", "failed"):
             if state == "failed":
                 confirmation_posts_done.pop(username, None)
-            # A failed exam must respect the API-provided retry_after before another exam.
             if state == "failed" and confirm_probe_pause.get(username, 0) > time.time():
                 continue
 
-            # Correct documented path: like_task means wait for a normal Like order.
             if how == "like_task" and like_service_available:
                 log(f"⏳ [{username}] يحتاج أول Like من خدمة Instagram Like؛ لن نوقف الحساب")
                 continue
 
-            # post=1 is a fallback only when there are no Like orders, or API says how=post.
             should_request_post = (not like_service_available) or how == "post"
             if not should_request_post:
                 continue
@@ -718,7 +713,6 @@ def handle_unconfirmed_accounts(like_service_available=False):
             if post_data.get("error") == "confirm_unavailable":
                 wait = retry_seconds(post_data, default=300)
                 confirm_probe_pause[username] = time.time() + max(300, wait)
-                # Critical: do NOT set account_pause here. A normal Like task may confirm it.
                 log(f"⏳ [{username}] confirm_unavailable؛ لا يوجد منشور، انتظار {max(300, wait)}s")
                 continue
 
@@ -771,7 +765,6 @@ def fetch_services():
         service["delay"] = delay
         selected.append(service)
 
-    # Process Like services before Follow: the first Like confirms an account.
     selected.sort(key=lambda service: (0 if service["action"] == "like" else 1, service["service_id"]))
     update_stat("services", [
         {"service_id": s["service_id"], "action": s["action"], "available": s.get("available", 0)}
@@ -795,6 +788,34 @@ def process_skipped_accounts(batch):
         log(f"⏸️ [{username}] skipped by API؛ الانتظار {wait}s ({skipped.get('limit', 'unknown')})")
 
 
+def _resolve_unconfirmed_meta(batch):
+    server_confirmation = batch.get("confirm")
+    if isinstance(server_confirmation, dict) and server_confirmation:
+        return (
+            server_confirmation.get("state", "unknown"),
+            server_confirmation.get("how", "unknown"),
+            retry_seconds(server_confirmation, default=60),
+            True,
+        )
+
+    for info in account_confirmation_info.values():
+        if info.get("state") and info.get("state") != "confirmed":
+            return (
+                info.get("state", "unknown"),
+                info.get("how", "unknown"),
+                retry_seconds(info, default=60),
+                False,
+            )
+
+    first = next(iter(account_confirmation_info.values()), {})
+    return (
+        first.get("state", "unknown"),
+        first.get("how", "unknown"),
+        retry_seconds(first, default=60),
+        False,
+    )
+
+
 def handle_getorders_error(service, batch):
     service_id = service["service_id"]
     error = batch.get("error", "unknown") if isinstance(batch, dict) else "invalid_response"
@@ -805,22 +826,13 @@ def handle_getorders_error(service, batch):
         log(f"⏳ {error} للخدمة {service_id}؛ احترام retry_after={wait}s")
 
     elif error == "account_not_confirmed":
-        server_confirmation = batch.get("confirm")
-        if not isinstance(server_confirmation, dict):
-            server_confirmation = {}
-
-        # /getOrders may omit the nested confirm object. In that case,
-        # use the latest authoritative snapshot from GET /accounts/confirm.
-        known = next(iter(account_confirmation_info.values()), {})
-        state = server_confirmation.get("state") or known.get("state", "unknown")
-        how = server_confirmation.get("how") or known.get("how", "unknown")
-        retry_source = server_confirmation if server_confirmation.get("retry_after") else known
-        wait = retry_seconds(retry_source, default=wait)
-        service_cooldowns[service_id] = time.time() + wait
+        state, how, meta_wait, has_nested = _resolve_unconfirmed_meta(batch)
+        effective_wait = max(wait, meta_wait) if meta_wait else wait
+        service_cooldowns[service_id] = time.time() + effective_wait
         log(
             f"⏳ account_not_confirmed للخدمة {service_id}; "
-            f"state={state}, how={how}, retry={wait}s; "
-            f"confirm_in_response={'yes' if bool(batch.get('confirm')) else 'no'}. "
+            f"state={state}, how={how}, retry={effective_wait}s; "
+            f"confirm_in_response={'yes' if has_nested else 'no'}. "
             "سيتم إعطاء الأولوية لخدمة Like."
         )
 
@@ -890,7 +902,6 @@ def process_orders(service, orders):
 
         success, reason = execute_ig_task(username, action, url)
         if success:
-            # Persist the report before attempting the network call. /report is idempotent.
             queue_report(order_id, username)
             process_pending_reports(force=False)
         else:
@@ -906,7 +917,6 @@ def process_orders(service, orders):
                 release_order(order_id, username, "/ignore")
                 log(f"⏸️ [{username}] توقف محلي لمدة {wait}s بسبب حد الحساب")
             elif decision == "drop":
-                # Release the assignment before dropping the unusable local session.
                 release_order(order_id, username, "/ignore")
                 ig_clients.pop(username, None)
                 with stats_lock:
@@ -918,7 +928,6 @@ def process_orders(service, orders):
             else:
                 release_order(order_id, username, "/ignore")
 
-        # Conservative pacing: never shorten the service's documented delay.
         time.sleep(delay)
 
 
@@ -963,7 +972,6 @@ def worker_loop():
                 handle_unconfirmed_accounts(like_service_available=like_available)
                 last_confirm_refresh = now
 
-            # Reports have priority because each taken assignment expires after 600 seconds.
             process_pending_reports(force=False)
 
             if not services:
@@ -993,10 +1001,6 @@ def worker_loop():
 
                 if status != 200 or not isinstance(batch, dict) or batch.get("error"):
                     batch_data = batch if isinstance(batch, dict) else {}
-                    # Keep the /services availability snapshot intact. An empty getOrders
-                    # response is temporary and must be retried after retry_after; setting
-                    # service["available"] = 0 here would suppress this service until the
-                    # next 300-second /services refresh.
                     result = handle_getorders_error(service, batch_data)
                     if result == "refresh_services":
                         refresh_needed = True
@@ -1024,9 +1028,6 @@ def worker_loop():
                     )
                     process_orders(service, orders)
                 else:
-                    # Some API responses may be HTTP 200 without an explicit error
-                    # while still containing no orders. Treat that as a temporary
-                    # empty result and respect retry_after when supplied.
                     wait = retry_seconds(batch, default=60)
                     service_cooldowns[service_id] = time.time() + wait
                     log(
@@ -1067,7 +1068,6 @@ def start_worker_once():
 
 @app.before_request
 def ensure_worker_started():
-    # Works with Gunicorn as well as `python app.py`.
     start_worker_once()
 
 
@@ -1088,7 +1088,6 @@ def health():
 
 
 if __name__ == "__main__":
-    # Use Gunicorn in Render for production; this is for local testing only.
     app.run(
         host="0.0.0.0",
         port=int(os.getenv("PORT", "10000")),
